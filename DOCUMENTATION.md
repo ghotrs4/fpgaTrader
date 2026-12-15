@@ -18,20 +18,16 @@ A baseline, end-to-end hardware trading pipeline written in Verilog, with a Pyth
 
 | Item | Status |
 |---|---|
-| Python generator and reference model (`sim/`) | **Run and checked.** Generates feeds for any seed, asserts the book never crosses, produces all golden files. |
-| Pipeline timing contract (timestamps, kill-switch alignment, 6-cycle latency, no encoder overlap) | **Checked** with a cycle-by-cycle Python mirror of the RTL register pipeline, 3 seeds, all four scoreboards matched. The mirror is a transliteration of the design, not the Verilog itself. |
-| Verilog source (`rtl/`) | **Written but not yet compiled.** Verilator and Yosys were not installed in the environment where this was produced. Structural checks passed (begin/end, case/endcase, module/endmodule balance, and every submodule instance connects exactly the ports its module declares). |
-| C++ testbench (`tb/`) | Compiles cleanly (`g++ -Wall -Wextra`) against a stub of the DUT generated from the top-level port list, so every signal name it uses exists. Not yet linked against real Verilator output. |
-| Yosys scripts (`synth/`) | Written, not yet run. |
+| Python generator and reference model (`sim/`) | Generates seeded feeds, asserts the book never crosses, and produces all expected-output files. |
+| Verilog and C++ testbench (`rtl/`, `tb/`) | The default 2,000-message `make sim` run builds with Verilator and passes all parser, book, risk, encoder, counter, and latency checks. The run log is `out/simulation.log`. |
+| Lint and synthesis (`make lint`, `make synth`, `make synth_ecp5`) | All targets run. Lint reports width, sequential blocking-assignment, and unused-signal warnings; Yosys reports no structural problems. |
 
-**First thing to do on your machine:**
+Run the normal verification flow with:
 
 ```bash
-make lint      # expect a few style warnings at most; fix any real errors first
-make sim       # builds with Verilator, runs, prints PASS/FAIL per stage
+make lint
+make sim       # builds with Verilator and writes OUT/simulation.log
 ```
-
-If the first build reports a Verilog error, it will be a small syntax or width issue in one file. The testbench output names the failing stage and record, so mismatches are quick to localise (see Troubleshooting).
 
 ---
 
@@ -43,11 +39,19 @@ Requirements: Python 3, Verilator (4.210+, 5.x recommended), a C++17 compiler, G
 make sim                              # generate feed + build + run + scoreboard
 make sim NMSG=10000 SEED=7            # bigger / different random feed
 make sim CLK_MHZ=300                  # change the clock used to convert cycles to ns
+python3 sim/gen_feed.py --n 2000 --seed 1 --outdir out
+                                        # generate the feed and golden files only
 make wave                             # same run, also writes build/wave.vcd
 make synth                            # Yosys generic synthesis, per-module stats
 make synth_ecp5                       # Yosys synth_ecp5 (LUT/FF/BRAM counts)
 make clean
 ```
+
+`make sim` also writes `out/simulation.log`. It contains the run summary and one
+line per risk decision, including the input timestamp, proposed order, exact
+top-of-book quantities and prices behind the signal, the imbalance/spread
+condition, and the risk-gate result. Set `OUT=...` to move both generated
+inputs and the log to another directory.
 
 Expected final lines of a passing run:
 
@@ -88,8 +92,9 @@ fpga_trading/
     ├── expected_events.txt      golden parser output
     ├── expected_tob.txt         golden top-of-book output
     ├── expected_risk.txt        golden risk decisions
-    ├── expected_orders.txt      golden transmitted orders
-    └── expected_summary.txt     golden end-of-run counters
+    ├── expected_orders.txt     golden transmitted orders
+    ├── expected_summary.txt    golden end-of-run counters
+    └── simulation.log          per-decision details and run report (`make sim`)
 ```
 
 ---
@@ -159,6 +164,14 @@ Macros for internal event types (`EV_ADD/CANCEL/EXEC`), wire bytes (`WIRE_*`), a
 - **Latency:** 1 cycle.
 - **Note:** the architecture (registered, fixed latency, sideband carried through) is the point. Replace the decision logic freely but keep the output interface.
 
+There is **no weighted matrix, machine-learning model, or multi-factor score**
+in this baseline. The strategy is a single top-of-book quantity-imbalance
+threshold (`IMB_K`, default 2): compare the displayed bid and ask quantities,
+then place a fixed-size order one tick inside the spread if the threshold and
+spread check pass. `out/simulation.log` prints the actual compared quantities
+and prices for every signal that reaches the risk gate. Risk acceptance is a
+separate set of ordered checks, not part of a strategy score.
+
 ### 5.5 `rtl/risk_gate.v`: pre-trade risk
 - **Purpose:** every order passes through here before leaving. All checks are evaluated in parallel in one cycle; the first failing check in priority order supplies the reason.
 - **Checks (priority order):** `KILL` (input asserted), `SIZE` (qty 0 or > `MAX_QTY`), `COLLAR` (price more than `COLLAR` ticks from the reference mid), `POSITION` (absolute position after the order > `MAX_POS`), `RATE` (fewer than `MIN_GAP` cycles since the last accepted order, measured with the timestamp sideband).
@@ -210,6 +223,47 @@ Produces a random order flow and runs it through `Pipeline` to write the stimulu
 - The kill switch window is placed automatically on the middle signal so `KILL` rejections appear; override with `--kill-start` / `--kill-len` (`--kill-len 0` disables it).
 - Options: `--n` (messages), `--seed`, `--outdir`.
 
+#### Python input instructions and generated market data
+
+The generator is run from the project root. For example:
+
+```bash
+python3 sim/gen_feed.py --n 2000 --seed 1 --outdir out
+python3 sim/gen_feed.py --n 5000 --seed 7 --outdir run7 --kill-start 12000 --kill-len 400
+python3 sim/gen_feed.py --n 2000 --seed 1 --outdir out --kill-len 0
+```
+
+`--n` sets the number of 8-byte messages, `--seed` makes the random sequence
+repeatable, and `--outdir` selects the output folder. `--kill-start` and
+`--kill-len` place the test kill-switch window at an explicit cycle; a length
+of zero disables it. Without `--kill-start`, the generator positions the
+default 400-cycle window around a middle strategy signal.
+
+Each message is an add, cancel, or execution, encoded as eight decimal byte
+values in `feed.txt`; its first line gives the message count and kill-window
+cycle bounds. Messages arrive one byte per simulated cycle, with a generated
+0-3-cycle idle gap before each one. The order-flow generator uses a seeded
+random number generator: it favors adds while the book is sparse, cancel/exec
+when it is very large, and otherwise chooses add/cancel/exec with
+40%/25%/35% weights. About 5% are intentionally invalid test messages. Prices
+drift slowly around a center and are constrained not to cross the opposite
+best price. The Python `Pipeline` then runs each generated event through the
+same book, strategy, and risk rules to create the expected-output scoreboards.
+
+The strategy decision itself uses the live best bid/ask and their aggregate
+quantities:
+
+- If `bid_qty >= IMB_K * ask_qty` and `bid_price + 1 < ask_price`, signal a
+  fixed-`ORDER_QTY` buy at `bid_price + 1`.
+- Otherwise, if `ask_qty >= IMB_K * bid_qty` and `ask_price - 1 > bid_price`,
+  signal a fixed-`ORDER_QTY` sell at `ask_price - 1`.
+- The midpoint rounded down is passed to the collar check. The risk gate then
+  applies kill, size, collar, position, and minimum-rate-gap checks in that
+  priority order.
+
+The generated message weights decide **what market event is simulated**; they
+are not weights in the trading strategy.
+
 ---
 
 ## 7. Testbench and build files
@@ -228,8 +282,14 @@ Reads `feed.txt`, expands it into a per-cycle schedule, drives the DUT, and **sa
 
 The first 10 mismatches per stage are printed with record number, field, and cycle. Exit code is 0 on PASS, 1 on FAIL. Build with `-DTRACE` (via `make wave`) to also dump a VCD waveform.
 
+The testbench writes the same final scoreboard and latency report to
+`<OUT>/simulation.log`, along with one concise line per risk decision. Each
+decision line shows its cycle and ingress timestamp, BUY/SELL and order
+quantity/price, matching best bid/ask and quantities, the exact imbalance and
+spread comparisons, midpoint reference, and accepted/rejected risk reason.
+
 ### 7.2 `Makefile`
-Targets: `sim`, `gen`, `lint`, `wave`, `synth`, `synth_ecp5`, `clean`. Variables: `NMSG`, `SEED`, `CLK_MHZ`, `OUT`. Verilator flags include `-Wno-fatal -Wno-lint -Wno-style` so warnings do not block the first build; tighten once the design is clean.
+Targets: `sim`, `gen`, `lint`, `wave`, `synth`, `synth_ecp5`, `clean`. Variables: `NMSG`, `SEED`, `CLK_MHZ`, `OUT`. Verilator flags include `-Wno-fatal -Wno-lint -Wno-style` so warnings do not block the first build; tighten once the design is clean. On Windows/MSYS2, run from the UCRT64 shell so GNU make, Verilator, and g++ use the same toolchain; the simulation build pins C++17 and Verilator's context-based time mode for MinGW-compatible linking.
 
 ### 7.3 `synth/synth_generic.ys`
 Keeps the hierarchy so `stat` reports LUT/FF/memory usage **per module**, plus a design total.

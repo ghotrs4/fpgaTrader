@@ -4,7 +4,8 @@ config.py - single source of truth for design parameters shared by the RTL
 
 Run `python3 sim/config.py --gflags` to print the Verilator parameter overrides
 (the Makefile does this automatically), so the RTL and the model cannot drift
-apart on numeric parameters.
+apart on numeric parameters. `--cflags` prints configuration values needed by
+the C++ testbench.
 
 Wire-format bytes and reason codes are duplicated in rtl/tt_defs.vh; change
 both together if you ever change them.
@@ -62,8 +63,15 @@ def gflags():
     return " ".join("-G%s=%d" % (k, v) for k, v in params.items())
 
 
+def cflags():
+    """C++ flags for configuration values needed by the testbench."""
+    return "-DIMB_K=%d" % IMB_K
+
+
 if __name__ == "__main__":
     if "--gflags" in sys.argv:
         print(gflags())
+    elif "--cflags" in sys.argv:
+        print(cflags())
     else:
         print(__doc__)

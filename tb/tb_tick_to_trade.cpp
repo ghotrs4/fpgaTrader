@@ -23,6 +23,7 @@
 // Usage: sim_tick_to_trade [datadir]      (datadir defaults to "out")
 // =============================================================================
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -41,7 +42,47 @@
 #define CLK_MHZ 250.0
 #endif
 
+#ifndef IMB_K
+#define IMB_K 2
+#endif
+
 typedef std::vector<long long> Rec;
+static FILE *g_log = NULL;
+
+static void reportf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    va_list log_args;
+    va_copy(log_args, args);
+    vprintf(fmt, args);
+    if (g_log) {
+        vfprintf(g_log, fmt, log_args);
+        fflush(g_log);
+    }
+    va_end(log_args);
+    va_end(args);
+}
+
+static void write_logf(const char *fmt, ...) {
+    if (!g_log) return;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(g_log, fmt, args);
+    fflush(g_log);
+    va_end(args);
+}
+
+static const char *risk_reason(unsigned reason) {
+    switch (reason) {
+    case 0: return "PASS";
+    case 1: return "KILL";
+    case 2: return "SIZE";
+    case 3: return "COLLAR";
+    case 4: return "POSITION";
+    case 5: return "RATE";
+    default: return "UNKNOWN";
+    }
+}
 
 // ---------------------------------------------------------------------------
 // helpers: file loading
@@ -91,15 +132,15 @@ static void cmp(Stage &s, size_t rec, const char *field, long long got, long lon
     if (got != exp) {
         s.errors++;
         if (s.errors <= 10)
-            printf("  MISMATCH [%s] record %zu field %-8s got %lld expected %lld (cycle %lld)\n",
-                   s.name, rec, field, got, exp, cycle);
+            reportf("  MISMATCH [%s] record %zu field %-8s got %lld expected %lld (cycle %lld)\n",
+                    s.name, rec, field, got, exp, cycle);
     }
 }
 
 static void count_check(Stage &s, const char *what, long long got, long long exp) {
     if (got != exp) {
         s.errors++;
-        printf("  MISMATCH [%s] %s: got %lld expected %lld\n", s.name, what, got, exp);
+        reportf("  MISMATCH [%s] %s: got %lld expected %lld\n", s.name, what, got, exp);
     }
 }
 
@@ -119,16 +160,15 @@ int main(int argc, char **argv) {
 
     struct Slot { bool valid; uint8_t data; };
     std::vector<Slot> sched;
-    long long kill_lo = 0, kill_hi = 0;
+    long long kill_lo = 0, kill_hi = 0, n_messages = 0;
     {
         std::ifstream f((dir + "/feed.txt").c_str());
         if (!f) {
             fprintf(stderr, "ERROR: cannot open %s/feed.txt (run `make gen` first)\n", dir.c_str());
             return 2;
         }
-        long long n;
-        f >> n >> kill_lo >> kill_hi;
-        for (long long i = 0; i < n; i++) {
+        f >> n_messages >> kill_lo >> kill_hi;
+        for (long long i = 0; i < n_messages; i++) {
             int gap;
             f >> gap;
             for (int g = 0; g < gap; g++) sched.push_back({false, 0});
@@ -145,6 +185,20 @@ int main(int argc, char **argv) {
     }
     const long long DRAIN = 64;                       // let the pipeline empty
     const long long total_cycles = (long long)sched.size() + DRAIN;
+    const std::string log_path = dir + "/simulation.log";
+    g_log = fopen(log_path.c_str(), "w");
+    if (!g_log) {
+        fprintf(stderr, "ERROR: cannot create simulation log %s\n", log_path.c_str());
+        return 2;
+    }
+    reportf("tick_to_trade simulation log\n");
+    reportf("input directory          : %s\n", dir.c_str());
+    reportf("market-data messages    : %lld\n", n_messages);
+    reportf("feed cycles + drain     : %zu + %lld = %lld\n",
+            sched.size(), DRAIN, total_cycles);
+    reportf("kill switch window      : cycles [%lld, %lld)\n", kill_lo, kill_hi);
+    reportf("strategy rule           : top-of-book imbalance threshold %d:1\n", IMB_K);
+    reportf("per-decision detail follows in this file.\n\n");
 
     // ---- build the DUT -----------------------------------------------------
     Vtick_to_trade *top = new Vtick_to_trade;
@@ -176,6 +230,16 @@ int main(int argc, char **argv) {
           st_ord("encoder"), st_lat("latency");
     size_t ev_i = 0, tob_i = 0, rg_i = 0, ord_i = 0;
     long long sig_n = 0;
+    struct BookContext {
+        bool bb_valid;
+        uint16_t bb_price;
+        uint32_t bb_qty;
+        bool ba_valid;
+        uint16_t ba_price;
+        uint32_t ba_qty;
+    };
+    std::map<long long, BookContext> tob_by_ts;
+    std::map<unsigned, size_t> reason_counts;
 
     uint8_t  tx_buf[8];
     int      tx_n = 0;
@@ -217,6 +281,15 @@ int main(int argc, char **argv) {
 
         // -- order book (top of book) --
         if (top->tob_valid) {
+            BookContext context;
+            context.bb_valid = top->bb_valid;
+            context.bb_price = top->bb_price;
+            context.bb_qty = top->bb_qty;
+            context.ba_valid = top->ba_valid;
+            context.ba_price = top->ba_price;
+            context.ba_qty = top->ba_qty;
+            tob_by_ts[(long long)top->tob_ts] = context;
+
             if (tob_i < exp_tob.size()) {
                 const Rec &e = exp_tob[tob_i];
                 cmp(st_tob, tob_i, "ts",   top->tob_ts,   e[0], cyc);
@@ -236,6 +309,7 @@ int main(int argc, char **argv) {
 
         // -- risk gate --
         if (top->rg_valid) {
+            reason_counts[(unsigned)top->rg_reason]++;
             if (rg_i < exp_rg.size()) {
                 const Rec &e = exp_rg[rg_i];
                 cmp(st_rg, rg_i, "ts",     top->rg_ts,     e[0], cyc);
@@ -245,6 +319,43 @@ int main(int argc, char **argv) {
                 cmp(st_rg, rg_i, "price",  top->rg_price,  e[4], cyc);
                 cmp(st_rg, rg_i, "qty",    top->rg_qty,    e[5], cyc);
                 st_rg.checked++;
+            }
+            std::map<long long, BookContext>::const_iterator book =
+                tob_by_ts.find((long long)top->rg_ts);
+            if (book == tob_by_ts.end()) {
+                st_rg.errors++;
+                reportf("  MISMATCH [decision log] no top-of-book context for timestamp %u\n",
+                        top->rg_ts);
+                write_logf("Decision %zu | cycle %lld | timestamp %u | ERROR: no matching top-of-book record\n",
+                           rg_i + 1, cyc, top->rg_ts);
+            } else {
+                const BookContext &b = book->second;
+                const uint16_t ref = (uint16_t)((b.bb_price + b.ba_price) >> 1);
+                const char *outcome = top->rg_pass ? "ACCEPTED" : "REJECTED";
+                const char *reason = risk_reason(top->rg_reason);
+                if (top->rg_side) {
+                    write_logf("Decision %zu | cycle %lld | input ts %u | BUY %u @ %u | "
+                               "book bid %u x %u / ask %u x %u | "
+                               "basis: bid qty %u >= %d x ask qty %u and %u+1 < %u; "
+                               "improve bid by 1, midpoint ref %u | risk: %s (%s)\n",
+                               rg_i + 1, cyc, top->rg_ts, (unsigned)top->rg_qty,
+                               (unsigned)top->rg_price, (unsigned)b.bb_price, (unsigned)b.bb_qty,
+                               (unsigned)b.ba_price, (unsigned)b.ba_qty,
+                               (unsigned)b.bb_qty, IMB_K, (unsigned)b.ba_qty,
+                               (unsigned)b.bb_price, (unsigned)b.ba_price, (unsigned)ref,
+                               outcome, reason);
+                } else {
+                    write_logf("Decision %zu | cycle %lld | input ts %u | SELL %u @ %u | "
+                               "book bid %u x %u / ask %u x %u | "
+                               "basis: ask qty %u >= %d x bid qty %u and %u-1 > %u; "
+                               "improve ask by 1, midpoint ref %u | risk: %s (%s)\n",
+                               rg_i + 1, cyc, top->rg_ts, (unsigned)top->rg_qty,
+                               (unsigned)top->rg_price, (unsigned)b.bb_price, (unsigned)b.bb_qty,
+                               (unsigned)b.ba_price, (unsigned)b.ba_qty,
+                               (unsigned)b.ba_qty, IMB_K, (unsigned)b.bb_qty,
+                               (unsigned)b.ba_price, (unsigned)b.bb_price, (unsigned)ref,
+                               outcome, reason);
+                }
             }
             rg_i++;
         }
@@ -307,42 +418,49 @@ int main(int argc, char **argv) {
 
     // ---- report ----------------------------------------------------------------
     const double ns_per_cycle = 1000.0 / CLK_MHZ;
-    printf("\n================ tick_to_trade simulation report ================\n");
-    printf("cycles simulated        : %lld (feed %zu + drain %lld)\n", total_cycles, sched.size(), DRAIN);
-    printf("kill switch window      : cycles [%lld, %lld)\n", kill_lo, kill_hi);
-    printf("\n%-12s %10s %10s\n", "stage", "checked", "errors");
+    reportf("\n================ tick_to_trade simulation report ================\n");
+    reportf("cycles simulated        : %lld (feed %zu + drain %lld)\n", total_cycles, sched.size(), DRAIN);
+    reportf("kill switch window      : cycles [%lld, %lld)\n", kill_lo, kill_hi);
+    reportf("\n%-12s %10s %10s\n", "stage", "checked", "errors");
     Stage *all[] = {&st_ev, &st_tob, &st_rg, &st_ord, &st_lat};
     long long total_err = 0;
     for (size_t i = 0; i < 5; i++) {
-        printf("%-12s %10lld %10lld\n", all[i]->name, all[i]->checked, all[i]->errors);
+        reportf("%-12s %10lld %10lld\n", all[i]->name, all[i]->checked, all[i]->errors);
         total_err += all[i]->errors;
     }
-    printf("\nparsed events           : %zu\n", ev_i);
-    printf("book rejects            : %u\n", (unsigned)top->book_rej_count);
-    printf("strategy signals        : %lld\n", sig_n);
-    printf("risk decisions          : %zu   (accepted %zu, rejected %zu)\n", rg_i, ord_i, rg_i - ord_i);
-    printf("orders transmitted      : %zu\n", ord_i);
-    printf("final position          : %d\n", (int)(int32_t)top->position);
+    reportf("\nparsed events           : %zu\n", ev_i);
+    reportf("book rejects            : %u\n", (unsigned)top->book_rej_count);
+    reportf("strategy signals        : %lld\n", sig_n);
+    reportf("risk decisions made     : %zu   (accepted %zu, rejected %zu)\n",
+            rg_i, ord_i, rg_i - ord_i);
+    reportf("decision outcomes       :");
+    for (std::map<unsigned, size_t>::const_iterator it = reason_counts.begin();
+         it != reason_counts.end(); ++it) {
+        reportf(" %s=%zu", risk_reason(it->first), it->second);
+    }
+    reportf("\norders transmitted      : %zu\n", ord_i);
+    reportf("final position          : %d\n", (int)(int32_t)top->position);
 
     if (tb_lat_cnt > 0) {
-        printf("\ntick-to-trade latency   : min %lld / max %lld cycles over %lld orders\n",
-               tb_lat_min, tb_lat_max, tb_lat_cnt);
-        printf("                          = %.1f ns at an ASSUMED %.0f MHz clock (%.2f ns/cycle)\n",
-               tb_lat_min * ns_per_cycle, (double)CLK_MHZ, ns_per_cycle);
-        printf("                          deterministic: %s\n", deterministic ? "YES" : "NO");
-        printf("latency histogram (cycles : count)\n");
+        reportf("\ntick-to-trade latency   : min %lld / max %lld cycles over %lld orders\n",
+                tb_lat_min, tb_lat_max, tb_lat_cnt);
+        reportf("                          = %.1f ns at an ASSUMED %.0f MHz clock (%.2f ns/cycle)\n",
+                tb_lat_min * ns_per_cycle, (double)CLK_MHZ, ns_per_cycle);
+        reportf("                          deterministic: %s\n", deterministic ? "YES" : "NO");
+        reportf("latency histogram (cycles : count)\n");
         for (int b = 0; b < 16; b++) {
             top->hist_sel = b;
             top->eval();
-            if (top->hist_val) printf("  %2d%s : %u\n", b, b == 15 ? "+" : " ", (unsigned)top->hist_val);
+            if (top->hist_val) reportf("  %2d%s : %u\n", b, b == 15 ? "+" : " ", (unsigned)top->hist_val);
         }
     } else {
-        printf("\nNo orders were transmitted, so no latency was measured.\n");
+        reportf("\nNo orders were transmitted, so no latency was measured.\n");
     }
 
     bool pass = (total_err == 0) && deterministic;
-    printf("\nRESULT: %s\n", pass ? "PASS" : "FAIL");
-    printf("=================================================================\n");
+    reportf("\nRESULT: %s\n", pass ? "PASS" : "FAIL");
+    reportf("detailed log             : %s\n", log_path.c_str());
+    reportf("=================================================================\n");
 
 #ifdef TRACE
     tfp->close();
@@ -350,5 +468,7 @@ int main(int argc, char **argv) {
 #endif
     top->final();
     delete top;
+    fclose(g_log);
+    g_log = NULL;
     return pass ? 0 : 1;
 }
