@@ -1,0 +1,22 @@
+# Yosys synthesis for a Lattice ECP5 target (best-supported open-source FPGA flow).
+# Run from the project root:  make synth_ecp5
+#
+# The printed statistics give LUT4 / flip-flop / block-RAM counts for the whole
+# design. For a real Fmax number, feed the JSON into nextpnr, e.g.:
+#
+#   nextpnr-ecp5 --25k --package CABGA381 --json build/tick_to_trade.json \
+#                --freq 150 --lpf-allow-unconstrained
+#
+# (the achieved frequency is reported at the end of the nextpnr log).
+
+read_verilog -I rtl rtl/itch_parser.v
+read_verilog -I rtl rtl/order_book.v
+read_verilog -I rtl rtl/strategy.v
+read_verilog -I rtl rtl/risk_gate.v
+read_verilog -I rtl rtl/order_encoder.v
+read_verilog -I rtl rtl/latency_unit.v
+read_verilog -I rtl rtl/tick_to_trade.v
+
+hierarchy -check -top tick_to_trade
+synth_ecp5 -top tick_to_trade -json build/tick_to_trade.json
+stat

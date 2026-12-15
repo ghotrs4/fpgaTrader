@@ -1,0 +1,16 @@
+# Generic Yosys synthesis with a per-module resource breakdown.
+# Run from the project root:  make synth   (or: yosys -s synth/synth_generic.ys)
+#
+# The hierarchy is kept (no flatten) so `stat` reports each module separately.
+
+read_verilog -I rtl rtl/itch_parser.v
+read_verilog -I rtl rtl/order_book.v
+read_verilog -I rtl rtl/strategy.v
+read_verilog -I rtl rtl/risk_gate.v
+read_verilog -I rtl rtl/order_encoder.v
+read_verilog -I rtl rtl/latency_unit.v
+read_verilog -I rtl rtl/tick_to_trade.v
+
+hierarchy -check -top tick_to_trade
+synth -top tick_to_trade
+stat -top tick_to_trade
